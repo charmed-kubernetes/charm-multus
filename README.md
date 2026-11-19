@@ -8,7 +8,8 @@ full information, please visit the
 
 ## Bundled releases
 
-The default release is Multus v4.3.2. The charm retains the **thin plugin**
+The `release` option defaults to Multus v3.9.1; the charm also bundles v4.3.2,
+which is selected explicitly (`juju config multus release=v4.3.2`). The charm retains the **thin plugin**
 deployment: Multus discovers the existing primary CNI configuration and adds
 secondary interfaces from `NetworkAttachmentDefinition` resources. It does not
 switch an existing installation to the thick daemon/shim architecture.
@@ -40,8 +41,8 @@ python3 upstream/update.py v3.9.3 v4.0.2 v4.1.4 v4.2.4 v4.3.2
 python3 upstream/update.py --check v3.9.3 v4.0.2 v4.1.4 v4.2.4 v4.3.2
 ```
 
-Update both `charmcraft.yaml` and `upstream/multus/version` when selecting a new
-default. Before rolling out a charm upgrade, ensure its images exist in the
+Update `upstream/multus/version` for the newest bundled release; changing the
+`release` default in `charmcraft.yaml` is a separate decision. Before rolling out a charm upgrade, ensure its images exist in the
 configured `image-registry` and validate primary-network connectivity, existing
 attachments, and creation/deletion of secondary-network pods during the rolling
 DaemonSet update. Never remove the primary CNI configuration or the existing
@@ -49,7 +50,7 @@ NetworkAttachmentDefinitions as part of the upgrade.
 
 ### Known upgrade issue: stale `00-multus.conf`
 
-The 3.x entrypoint always writes `/etc/cni/net.d/00-multus.conf`. The default
+The 3.x entrypoint always writes `/etc/cni/net.d/00-multus.conf`. The
 v4.3.2 thin entrypoint (and v4.2.4) writes `00-multus.conflist` instead when the
 primary CNI configuration uses CNI version 1.0.0 or later (for example Calico
 v3.32), and it does not remove an existing `00-multus.conf`. Container runtimes
