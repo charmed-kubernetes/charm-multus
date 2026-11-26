@@ -1,0 +1,14 @@
+apiVersion: kubeovn.io/v1
+kind: Subnet
+metadata:
+  name: migrationnet
+spec:
+  protocol: IPv4
+  cidrBlock: 10.167.0.0/16
+  default: false
+  excludeIps:
+    - 10.167.0.1
+  gateway: 10.167.0.1
+  gatewayType: distributed
+  natOutgoing: true
+  namespaces: []

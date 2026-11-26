@@ -8,8 +8,9 @@ full information, please visit the
 
 ## Bundled releases
 
-The `release` option defaults to Multus v3.9.1; the charm also bundles v4.3.2,
-which is selected explicitly (`juju config multus release=v4.3.2`). The charm retains the **thin plugin**
+The `release` option defaults to Multus v3.9.1. Bundled opt-in patch releases
+include v3.9.3, v4.0.2, v4.1.4, v4.2.4 and v4.3.2; select one explicitly
+(for example, `juju config multus release=v4.3.2`). The charm retains the **thin plugin**
 deployment: Multus discovers the existing primary CNI configuration and adds
 secondary interfaces from `NetworkAttachmentDefinition` resources. It does not
 switch an existing installation to the thick daemon/shim architecture.
@@ -41,68 +42,65 @@ python3 upstream/update.py v3.9.3 v4.0.2 v4.1.4 v4.2.4 v4.3.2
 python3 upstream/update.py --check v3.9.3 v4.0.2 v4.1.4 v4.2.4 v4.3.2
 ```
 
-Update `upstream/multus/version` for the newest bundled release; changing the
-`release` default in `charmcraft.yaml` is a separate decision. Before rolling out a charm upgrade, ensure its images exist in the
+Keep `upstream/multus/version` and the `release` default in `charmcraft.yaml` at
+v3.9.1; new manifests are opt-in additions, not a default upgrade. Before rolling
+out a charm upgrade, ensure its images exist in the
 configured `image-registry` and validate primary-network connectivity, existing
 attachments, and creation/deletion of secondary-network pods during the rolling
 DaemonSet update. Never remove the primary CNI configuration or the existing
 NetworkAttachmentDefinitions as part of the upgrade.
 
-### Known upgrade issue: stale `00-multus.conf`
+### Automatic forward migration to `00-multus.conflist`
 
-The 3.x entrypoint always writes `/etc/cni/net.d/00-multus.conf`. The
-v4.3.2 thin entrypoint (and v4.2.4) writes `00-multus.conflist` instead when the
-primary CNI configuration uses CNI version 1.0.0 or later (for example Calico
-v3.32), and it does not remove an existing `00-multus.conf`. Container runtimes
-load the alphabetically first configuration, so the old `00-multus.conf` stays in
-use with its old CNI version and its old copy of the primary configuration. The
-same happens when the primary CNI moves to 1.0.0 or later after Multus v4.x is
-installed and the Multus pods restart. Upstream provides no startup migration,
-and the charm does not modify node files.
+The 3.x entrypoint writes `/etc/cni/net.d/00-multus.conf`. With an explicitly
+selected v4.2.4 or v4.3.2 and a primary CNI configuration at version 1.0.0 or
+later, the newer entrypoint writes `00-multus.conflist` instead. The charm patches
+the Multus DaemonSet with a per-node migration helper so the old `.conf` cannot
+continue shadowing a verified replacement `.conflist`.
 
-Older bundled releases differ: v4.0.2 and v4.1.4 write a `.conflist` only for
-exactly CNI 1.0.0, and v4.0.2 can select an existing `00-multus.conf` as its
-primary configuration. The procedure below covers only the forward transition
-with v4.3.2 (or v4.2.4); it is not a general fix for older releases.
+The helper moves only the old `00-multus.conf` to a unique backup under
+`/etc/cni/net.d/.multus-backups/`. It does so only after checking that the old
+file is a Multus configuration and the replacement's Multus delegate exactly
+matches the current primary CNI configuration. The primary CNI must use a valid
+version of at least 1.0.0. Malformed, foreign, symlinked or stale configurations,
+and changes observed during validation are not accepted.
 
-Both files can also exist the other way round: after the primary CNI moves back
-below 1.0.0, v4.3.2 writes a current `00-multus.conf` and leaves an old
-`00-multus.conflist`. The presence of both files alone therefore does not show
-which one is stale.
+For safety, every active `.conf` and `.conflist` is validated, including trailing
+files. An unrelated malformed file can therefore block readiness rather than
+authorizing an uncertain migration. A file sorted ahead of Multus also blocks it.
 
-On each node, after the Multus pod on that node runs the v4.3.2 image and its
-`kube-multus` log shows `multus config file is created.`, run this read-only
-check:
+For v4.3.2, the charm also enables the upstream
+configuration watcher so later primary-CNI changes regenerate the replacement.
+For v4.2.4, restart the Multus pods after a primary-CNI change; the helper waits
+for the entrypoint to regenerate a matching replacement before moving anything.
 
-```bash
-sudo python3 - <<'EOF'
-import json
-from pathlib import Path
+No node-file edits are needed on the charm unit. The primary configuration,
+replacement conflist, workloads and NetworkAttachmentDefinitions are not changed
+by this migration. If the primary CNI moves below 1.0.0, the helper keeps the
+`.conf`; the presence of both files alone never authorizes deletion. Older
+selectors, including the default v3.9.1, retain their existing behavior.
 
-d = Path("/etc/cni/net.d")
-configs = sorted(p for p in d.iterdir() if p.suffix in (".conf", ".conflist"))
-primary = next(p for p in configs if not p.name.startswith("00-multus.conf"))
-current = json.loads(primary.read_text())
-old = json.loads((d / "00-multus.conf").read_text())
-new = json.loads((d / "00-multus.conflist").read_text())
-version = tuple(int(part) for part in current["cniVersion"].split("."))
-print("primary config:", primary.name, current["cniVersion"])
-print("primary cniVersion >= 1.0.0:", version >= (1, 0, 0))
-print("00-multus.conf is a Multus config:", old.get("type") == "multus")
-print("00-multus.conflist was generated from the current primary:",
-      new["plugins"][0]["type"] == "multus"
-      and new["plugins"][0]["delegates"] == [current])
-EOF
-```
+The helper revalidates file snapshots before and after the atomic backup move.
+If it observes a concurrent change, it attempts restoration without overwriting
+a producer's newer file. Primary CNI writers do not share a lock with the helper,
+so validation and rename are not a single transaction; retained backups and
+fail-closed readiness do not replace live upgrade and connectivity testing.
+The helper never prunes retained backups. Race restoration uses an exclusive
+hard link so it cannot overwrite a newer source; a later in-place write to that
+restored source also changes its linked backup. Preserve an independent copy
+before maintenance that edits restored files in place.
 
-Only if all three checks print `True`, move the old file out of the CNI
-configuration directory (keeping it as a backup), then create a test pod on that
-node and verify its primary network, DNS, requested secondary interface and
-`k8s.v1.cni.cncf.io/network-status` annotation:
+The migration helper uses an immutable, multi-architecture Python 3.12 image.
+Like the Multus images, it is rewritten through `image-registry`; mirror it
+before selecting v4.2.4 or v4.3.2 in a registry-restricted deployment. Preserve
+the multi-architecture index digest when mirroring, not just one platform's
+manifest. With `image-registry` unset, the upstream image references are used.
 
-```bash
-sudo mv /etc/cni/net.d/00-multus.conf /root/00-multus.conf.pre-v4
-```
+After an explicit version change, verify the DaemonSet is ready on every node
+and create a test pod to check primary networking, DNS, its requested secondary
+interface and the `k8s.v1.cni.cncf.io/network-status` annotation. Pending or unsafe
+forward migration keeps the helper unready rather than silently reporting success.
+The helper logs refusal reasons when they change, and failed readiness probes
+include the reason in their output. SIGTERM finishes an in-progress filesystem
+operation and exits without waiting through the idle polling interval.
 
-If any check prints `False` or fails, change nothing on that node. Never remove
-or edit the primary CNI's own configuration files.
