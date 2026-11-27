@@ -75,12 +75,34 @@ def cni_dir(tmp_path):
     return tmp_path
 
 
+@pytest.fixture
+def primary_alias(cni_dir):
+    target = cni_dir / "01-kube-ovn.conflist"
+    (cni_dir / PRIMARY).rename(target)
+    alias = cni_dir / "01-default.conflist"
+    alias.symlink_to(target.name)
+    return alias, target
+
+
 def _assert_refused(directory):
     before = _bytes(directory)
     assert not migration.migrate_cni_config(directory)
     assert not migration.migration_ready(directory)
     assert _bytes(directory) == before
     assert (directory / migration.OLD_CONFIG).exists()
+
+
+def _replace_primary_entry(alias, target, component):
+    if component == "rewrite":
+        target.write_bytes(target.read_bytes() + b"\n")
+        return
+    replacement = alias.parent / "producer.tmp"
+    if component == "link":
+        replacement.symlink_to(os.readlink(alias))
+        replacement.replace(alias)
+    else:
+        replacement.write_bytes(target.read_bytes())
+        replacement.replace(target)
 
 
 def test_forward_move_preserves_consumer_and_all_file_bytes(cni_dir):
@@ -389,6 +411,212 @@ def test_symlinked_config_is_refused_and_target_is_untouched(
     _assert_refused(cni_dir)
     assert (cni_dir / name).is_symlink()
     assert target.read_bytes() == before
+
+
+def test_primary_basename_symlink_preserves_alias_target_and_consumer(
+    cni_dir, primary_alias
+):
+    alias, target = primary_alias
+    target.write_bytes(b"  " + target.read_bytes() + b"\n\t")
+    target.chmod(0o640)
+    before_bytes = target.read_bytes()
+    before = [path.lstat() for path in (alias, target)]
+    replacement = _read(cni_dir / migration.NEW_CONFIG)
+    assert not migration.migration_ready(cni_dir)
+
+    assert migration.migrate_cni_config(cni_dir)
+
+    assert migration.migration_ready(cni_dir)
+    assert _consumer(cni_dir) == (migration.NEW_CONFIG, replacement)
+    assert alias.is_symlink()
+    assert os.readlink(alias) == target.name
+    assert alias.read_bytes() == target.read_bytes() == before_bytes
+    # Reading may update atime, but migration must not change either entry.
+    for path, original in zip((alias, target), before):
+        current = path.lstat()
+        for attribute in (
+            "st_dev",
+            "st_ino",
+            "st_mode",
+            "st_uid",
+            "st_gid",
+            "st_size",
+            "st_mtime_ns",
+            "st_ctime_ns",
+        ):
+            assert getattr(current, attribute) == getattr(original, attribute)
+
+
+def test_legacy_primary_alias_keeps_old_consumer_ready(cni_dir, primary_alias):
+    alias, target = primary_alias
+    primary = _read(target)
+    primary["cniVersion"] = "0.4.0"
+    _write(target, primary)
+    old = _read(cni_dir / migration.OLD_CONFIG)
+    old["delegates"] = [primary]
+    _write(cni_dir / migration.OLD_CONFIG, old)
+    before = _bytes(cni_dir)
+
+    assert not migration.migrate_cni_config(cni_dir)
+    assert migration.migration_ready(cni_dir)
+    assert _consumer(cni_dir) == (migration.OLD_CONFIG, old)
+    assert os.readlink(alias) == target.name
+    assert _bytes(cni_dir) == before
+    assert not (cni_dir / migration.BACKUP_DIRECTORY).exists()
+
+
+@pytest.mark.parametrize(
+    "kind", ["parent", "subdirectory", "chained", "dangling", "directory", "fifo"]
+)
+def test_unsafe_primary_alias_is_refused_without_touching_target(
+    cni_dir, primary_alias, kind
+):
+    alias, target = primary_alias
+    alias.unlink()
+    if kind == "parent":
+        link = "../" + cni_dir.name + "/" + target.name
+    elif kind == "subdirectory":
+        nested = cni_dir / "nested" / "primary"
+        nested.parent.mkdir()
+        nested.write_bytes(target.read_bytes())
+        link = "nested/primary"
+    elif kind == "chained":
+        (cni_dir / "primary-link").symlink_to(target.name)
+        link = "primary-link"
+    elif kind == "dangling":
+        link = "missing-primary"
+    else:
+        link = "nonregular-primary"
+        if kind == "directory":
+            (cni_dir / link).mkdir()
+        else:
+            os.mkfifo(cni_dir / link)
+    alias.symlink_to(link)
+    target_bytes = target.read_bytes()
+
+    _assert_refused(cni_dir)
+
+    assert _consumer(cni_dir)[0] == migration.OLD_CONFIG
+    assert os.readlink(alias) == link
+    assert target.read_bytes() == target_bytes
+
+
+@pytest.mark.parametrize("name", [migration.OLD_CONFIG, migration.NEW_CONFIG])
+def test_basename_symlinked_multus_config_is_still_refused(cni_dir, name):
+    path = cni_dir / name
+    target = cni_dir / "saved-multus.tmp"
+    path.rename(target)
+    path.symlink_to(target.name)
+    before = target.read_bytes()
+
+    _assert_refused(cni_dir)
+
+    assert path.is_symlink()
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("component", ["link", "target", "rewrite"])
+@pytest.mark.parametrize("probe", [False, True])
+def test_primary_alias_change_while_target_is_open_is_refused(
+    cni_dir, primary_alias, monkeypatch, component, probe
+):
+    alias, target = primary_alias
+    old = cni_dir / migration.OLD_CONFIG
+    old_bytes = old.read_bytes()
+    if probe:
+        old.unlink()
+    inode = target.stat().st_ino
+    original_fstat = migration.os.fstat
+    changed = False
+    producer_files = None
+
+    def replace_while_open(fd):
+        nonlocal changed, producer_files
+        info = original_fstat(fd)
+        if info.st_ino == inode and not changed:
+            changed = True
+            _replace_primary_entry(alias, target, component)
+            producer_files = _bytes(cni_dir)
+        return info
+
+    monkeypatch.setattr(migration.os, "fstat", replace_while_open)
+    action = migration.migration_ready if probe else migration.migrate_cni_config
+    assert not action(cni_dir)
+    assert changed
+    assert _bytes(cni_dir) == producer_files
+    assert not (cni_dir / migration.BACKUP_DIRECTORY).exists()
+    if not probe:
+        assert old.read_bytes() == old_bytes
+    assert _consumer(cni_dir)[0] == (
+        migration.NEW_CONFIG if probe else migration.OLD_CONFIG
+    )
+
+
+@pytest.mark.parametrize("component", ["link", "target", "rewrite"])
+@pytest.mark.parametrize("read_number", [1, 2])
+@pytest.mark.parametrize("probe", [False, True])
+def test_primary_alias_change_while_reading_later_config_is_refused(
+    cni_dir, primary_alias, monkeypatch, component, read_number, probe
+):
+    alias, target = primary_alias
+    old = cni_dir / migration.OLD_CONFIG
+    old_bytes = old.read_bytes()
+    if probe:
+        old.unlink()
+    original_read = migration._read_file
+    reads = 0
+    producer_files = None
+
+    def read_then_replace(directory, filename):
+        nonlocal reads, producer_files
+        snapshot = original_read(directory, filename)
+        if filename == migration.NEW_CONFIG:
+            reads += 1
+            if reads == read_number:
+                _replace_primary_entry(alias, target, component)
+                producer_files = _bytes(cni_dir)
+        return snapshot
+
+    monkeypatch.setattr(migration, "_read_file", read_then_replace)
+    action = migration.migration_ready if probe else migration.migrate_cni_config
+    assert not action(cni_dir)
+    assert reads == read_number
+    assert _bytes(cni_dir) == producer_files
+    assert not (cni_dir / migration.BACKUP_DIRECTORY).exists()
+    if not probe:
+        assert old.read_bytes() == old_bytes
+    assert _consumer(cni_dir)[0] == (
+        migration.NEW_CONFIG if probe else migration.OLD_CONFIG
+    )
+
+
+@pytest.mark.parametrize("component", ["link", "target", "rewrite"])
+def test_primary_alias_change_at_rename_restores_old_consumer(
+    cni_dir, primary_alias, monkeypatch, component
+):
+    alias, target = primary_alias
+    original_rename = migration.os.rename
+    old = cni_dir / migration.OLD_CONFIG
+    old_bytes = old.read_bytes()
+    producer_bytes = None
+
+    def replace_then_rename(*args, **kwargs):
+        nonlocal producer_bytes
+        _replace_primary_entry(alias, target, component)
+        producer_bytes = target.read_bytes()
+        original_rename(*args, **kwargs)
+
+    monkeypatch.setattr(migration.os, "rename", replace_then_rename)
+    assert not migration.migrate_cni_config(cni_dir)
+    backups = list((cni_dir / migration.BACKUP_DIRECTORY).rglob(migration.OLD_CONFIG))
+    assert len(backups) == 1
+    assert old.read_bytes() == backups[0].read_bytes() == old_bytes
+    assert old.stat().st_ino == backups[0].stat().st_ino
+    assert _consumer(cni_dir)[0] == migration.OLD_CONFIG
+    assert alias.is_symlink()
+    assert os.readlink(alias) == target.name
+    assert target.read_bytes() == producer_bytes
+    assert not migration.migration_ready(cni_dir)
 
 
 def test_symlinked_backup_directory_is_refused(cni_dir, tmp_path_factory):

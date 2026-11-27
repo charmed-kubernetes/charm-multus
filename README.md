@@ -62,8 +62,12 @@ The helper moves only the old `00-multus.conf` to a unique backup under
 `/etc/cni/net.d/.multus-backups/`. It does so only after checking that the old
 file is a Multus configuration and the replacement's Multus delegate exactly
 matches the current primary CNI configuration. The primary CNI must use a valid
-version of at least 1.0.0. Malformed, foreign, symlinked or stale configurations,
-and changes observed during validation are not accepted.
+version of at least 1.0.0. A primary CNI file may be a single relative-basename
+symlink to a regular file in the same directory, as with CK's Kube-OVN alias;
+both link and target identities are checked without modifying either. Absolute,
+parent/subdirectory, chained or dangling links, and symlinked Multus configs are
+rejected. Malformed, foreign or stale configurations and changes observed during
+validation are not accepted.
 
 For safety, every active `.conf` and `.conflist` is validated, including trailing
 files. An unrelated malformed file can therefore block readiness rather than

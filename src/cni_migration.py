@@ -3,6 +3,9 @@
 
 """Conservatively retire the obsolete Multus .conf after a proven forward upgrade.
 
+Primary CNI files may use one same-directory basename symlink to a regular file;
+both identities are revalidated. Generated Multus configs must be regular files.
+
 Only the old file is moved. CNI producers do not share a lock with this helper.
 Snapshots are checked before and after rename. On an observed race, restoration
 is attempted without overwriting a producer's new source; the backup is retained.
@@ -41,6 +44,7 @@ class _Snapshot:
     signature: tuple
     data: bytes
     config: dict
+    target: tuple = None
 
 
 @dataclass(frozen=True)
@@ -92,8 +96,21 @@ def _finite_float(value):
 
 
 def _read_file(directory, name):
+    entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    target = None
+    if stat.S_ISLNK(entry.st_mode):
+        if name in (OLD_CONFIG, NEW_CONFIG):
+            raise _UnsafeConfig("symlinked Multus configuration: " + name)
+        target = os.readlink(name, dir_fd=directory)
+        # CK's primary alias is a single basename, never a path or another link.
+        if target in (".", "..", OLD_CONFIG, NEW_CONFIG) or "/" in target:
+            raise _UnsafeConfig("unsafe primary CNI symlink: " + name)
     # NONBLOCK prevents a concurrently substituted FIFO from blocking the loop.
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    fd = os.open(
+        target if target is not None else name,
+        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+        dir_fd=directory,
+    )
     try:
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
@@ -101,11 +118,18 @@ def _read_file(directory, name):
         with os.fdopen(fd, "rb", closefd=False) as stream:
             data = stream.read()
         after = os.fstat(fd)
-        current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        current = os.stat(
+            target if target is not None else name,
+            dir_fd=directory,
+            follow_symlinks=False,
+        )
         if _signature(before) != _signature(after) or _signature(after) != _signature(
             current
         ):
             raise _UnsafeConfig("CNI file changed during read: " + name)
+        current_entry = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if _signature(current_entry) != _signature(entry):
+            raise _UnsafeConfig("CNI entry changed during read: " + name)
     finally:
         os.close(fd)
     # Explicit UTF-8 and strict decoding reject partial, non-standard JSON too.
@@ -117,7 +141,12 @@ def _read_file(directory, name):
     )
     if not isinstance(value, dict):
         raise _UnsafeConfig("CNI configuration is not an object: " + name)
-    return _Snapshot(_signature(after), data, value)
+    return _Snapshot(
+        _signature(entry),
+        data,
+        value,
+        (target, _signature(after)) if target is not None else None,
+    )
 
 
 def _version(config):
@@ -183,6 +212,10 @@ def _inspect(directory):
         snapshot = _read_file(directory, name)
         files[name] = snapshot
         version, types = _config(snapshot.config, name.endswith(".conflist"))
+        if snapshot.target is not None and any(
+            plugin in ("multus", "multus-shim") for plugin in types
+        ):
+            raise _UnsafeConfig("symlinked configuration is not a primary CNI: " + name)
         if "multus" not in types and "multus-shim" not in types and primary is None:
             primary = snapshot.config
             primary_version = version
@@ -241,6 +274,13 @@ def _unchanged(directory, state):
         current = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if _signature(current) != snapshot.signature:
             raise _UnsafeConfig("CNI file changed during validation: " + name)
+        if snapshot.target is not None:
+            target, signature = snapshot.target
+            current_target = os.stat(target, dir_fd=directory, follow_symlinks=False)
+            if _signature(current_target) != signature:
+                raise _UnsafeConfig(
+                    "primary CNI target changed during validation: " + name
+                )
 
 
 def _same_directory(path, directory, parent=None):

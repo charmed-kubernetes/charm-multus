@@ -267,7 +267,7 @@ def multinic_pod(k8s_client, kube_ovn_nad):
 
 
 @pytest_asyncio.fixture()
-async def migration_network(ops_test, k8s_client, k8s_model):
+async def migration_network(ops_test, k8s_client, k8s_model, kubectl):
     """Keep the secondary subnet distinct from the model's primary network."""
     if ops_test.request.config.option.model:
         pytest.skip("CNI migration requires a disposable test model")
@@ -297,6 +297,12 @@ async def migration_network(ops_test, k8s_client, k8s_model):
                 await model.wait_for_idle(status="active", timeout=60 * 5)
             finally:
                 client.delete(type(subnet), subnet.metadata.name)
+                await kubectl(
+                    "wait",
+                    "--for=delete",
+                    f"subnets.kubeovn.io/{subnet.metadata.name}",
+                    "--timeout=180s",
+                )
 
 
 @pytest_asyncio.fixture()
