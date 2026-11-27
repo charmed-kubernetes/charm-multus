@@ -4,6 +4,7 @@ metadata:
   name: migrationnet
 spec:
   protocol: IPv4
+  provider: migrationnet.default.ovn
   cidrBlock: 10.167.0.0/16
   default: false
   excludeIps:
