@@ -110,3 +110,34 @@ def test_refresh_preserves_release_selection(lk_client, user_release):
     assert _applied_daemonset_images(lk_client) == {expected}
     assert refreshed.charm.stored.deployed
     refreshed.cleanup()
+
+
+@pytest.mark.parametrize(
+    "registry", ["ghcr.io/canonical/cdk", "registry.test:5000/cdk"]
+)
+@pytest.mark.parametrize("release", BUNDLES)
+def test_stale_conf_cleanup(harness, release, registry):
+    """v4.0.2 and later remove only the 3.x 00-multus.conf before starting."""
+    harness.update_config({"release": release, "image-registry": registry})
+    daemonset = next(
+        rsc.resource
+        for rsc in harness.charm.manifests.resources
+        if rsc.kind == "DaemonSet"
+    )
+    spec = daemonset.spec.template.spec
+    cleanup = [c for c in spec.initContainers if c.name == "remove-stale-multus-conf"]
+    others = [c for c in spec.containers + spec.initContainers if c not in cleanup]
+    tag = spec.containers[0].image.rsplit(":", 1)[1]
+    assert {c.image for c in others} == {
+        f"{registry}/k8snetworkplumbingwg/multus-cni:{tag}"
+    }
+    if release in ("v3.9.1", "v3.9.3", "v4.0"):
+        assert not cleanup
+        return
+    (container,) = cleanup
+    assert spec.initContainers[-1] is container
+    assert container.image == f"{registry}/k8snetworkplumbingwg/multus-cni:v3.9.1"
+    assert container.command == ["rm", "-f", "/host/etc/cni/net.d/00-multus.conf"]
+    assert [(m.name, m.mountPath) for m in container.volumeMounts] == [
+        ("cni", "/host/etc/cni/net.d")
+    ]

@@ -45,10 +45,17 @@ attachments, and creation/deletion of secondary-network pods during the rolling
 DaemonSet update. Never remove the primary CNI configuration or the existing
 NetworkAttachmentDefinitions as part of the upgrade.
 
-### Stale `00-multus.conf` after upgrading to v4.2.4 or later
+### Upgrading to Charmed Kubernetes 1.36
 
-The 3.x entrypoint writes `/etc/cni/net.d/00-multus.conf`. Switching an existing
-v3.9.x deployment to v4.2.4 or later on a primary CNI with `cniVersion` 1.0.0 or
-later makes the thin plugin write `00-multus.conflist` instead, leaving the old
-`00-multus.conf` in place. After the rollout completes, remove
-`/etc/cni/net.d/00-multus.conf` on each node.
+Refresh the multus charm to the v4.3.2 default **before** upgrading Calico to
+3.32. The 3.x releases write `/etc/cni/net.d/00-multus.conf`; v4 releases write
+`00-multus.conflist` when the primary CNI uses `cniVersion` 1.0.0 or later. A
+leftover `00-multus.conf` sorts first and wins, so releases v4.0.2 and later
+run an init container that removes only `/etc/cni/net.d/00-multus.conf` before
+Multus starts. It uses the multus-cni v3.9.1 image (v4 images are distroless,
+without `rm`), so that image must also be available in the configured
+`image-registry`.
+
+If Calico was upgraded first and new pods already fail with
+`unsupported CNI result version "1.0.0"`, remove `/etc/cni/net.d/00-multus.conf`
+on each node; the charm can then roll out the new release.
