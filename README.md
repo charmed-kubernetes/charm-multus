@@ -8,9 +8,11 @@ full information, please visit the
 
 ## Bundled releases
 
-The `release` option defaults to Multus v3.9.1. Bundled opt-in patch releases
-include v3.9.3, v4.0.2, v4.1.4, v4.2.4 and v4.3.2; select one explicitly
-(for example, `juju config multus release=v4.3.2`). The charm retains the **thin plugin**
+The `release` option defaults to Multus v4.3.2. The 3.x releases write a
+`cniVersion` 0.3.1 Multus configuration, which cannot return the `cniVersion`
+1.0.0 results of Calico 3.32 (Charmed Kubernetes 1.36). Bundled releases
+v3.9.1, v3.9.3, v4.0.2, v4.1.4 and v4.2.4 remain selectable (for example,
+`juju config multus release=v4.2.4`). The charm retains the **thin plugin**
 deployment: Multus discovers the existing primary CNI configuration and adds
 secondary interfaces from `NetworkAttachmentDefinition` resources. It does not
 switch an existing installation to the thick daemon/shim architecture.
@@ -36,9 +38,8 @@ python3 upstream/update.py v3.9.3 v4.0.2 v4.1.4 v4.2.4 v4.3.2
 python3 upstream/update.py --check v3.9.3 v4.0.2 v4.1.4 v4.2.4 v4.3.2
 ```
 
-Keep `upstream/multus/version` and the `release` default in `charmcraft.yaml` at
-v3.9.1; new manifests are opt-in additions, not a default upgrade. Before rolling
-out a charm upgrade, ensure its images exist in the
+Keep `upstream/multus/version` and the `release` default in `charmcraft.yaml`
+in sync (v4.3.2). Before rolling out a charm upgrade, ensure its images exist in the
 configured `image-registry` and validate primary-network connectivity, existing
 attachments, and creation/deletion of secondary-network pods during the rolling
 DaemonSet update. Never remove the primary CNI configuration or the existing

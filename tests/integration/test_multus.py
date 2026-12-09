@@ -28,7 +28,7 @@ async def test_deploy_charm(ops_test, k8s_model, kubectl):
         await model.block_until(lambda: "multus" in model.applications, timeout=60 * 3)
         await model.wait_for_idle(status="active", timeout=60 * 5)
         config = await model.applications["multus"].get_config()
-        assert config["release"]["value"] == "v3.9.1"
+        assert config["release"]["value"] == "v4.3.2"
 
     await kubectl(
         "rollout",
@@ -48,7 +48,7 @@ async def test_deploy_charm(ops_test, k8s_model, kubectl):
         for item in daemonset["spec"]["template"]["spec"]["containers"]
         if item["name"] == "kube-multus"
     )
-    assert container["image"].endswith(":v3.9.1"), container["image"]
+    assert container["image"].endswith(":v4.3.2"), container["image"]
 
     # wait until all kubernetes-worker units have multus CNI config installed
     deadline = time.time() + 600

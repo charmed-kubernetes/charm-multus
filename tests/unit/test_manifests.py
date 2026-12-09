@@ -58,6 +58,23 @@ def test_loadable_thin_bundles(harness, release):
     assert (major >= 4) == (command == ["/thin_entrypoint"])
 
 
+@pytest.mark.parametrize("release", [None, ""])
+def test_default_release(harness, release):
+    """Unset and empty release both deploy the v4.3.2 thin plugin."""
+    if release is not None:
+        harness.update_config({"release": release})
+    assert harness.charm.manifests.current_release == "v4.3.2"
+    daemonset = next(
+        rsc.resource
+        for rsc in harness.charm.manifests.resources
+        if rsc.kind == "DaemonSet"
+    )
+    assert [
+        container.image.rsplit(":", 1)[1]
+        for container in daemonset.spec.template.spec.containers
+    ] == ["v4.3.2"]
+
+
 def _applied_daemonset_images(lk_client):
     return {
         container.image.rsplit(":", 1)[1]
@@ -70,8 +87,8 @@ def _applied_daemonset_images(lk_client):
 
 @pytest.mark.parametrize("user_release", [None, "v3.9.1", "v4.3.2"])
 def test_refresh_preserves_release_selection(lk_client, user_release):
-    """Refresh re-applies the selected release; newer releases are explicit opt-ins."""
-    expected = user_release or "v3.9.1"
+    """Refresh re-applies the selected release, or the v4.3.2 default."""
+    expected = user_release or "v4.3.2"
 
     installed = Harness(MultusCharm)
     installed.set_leader()
