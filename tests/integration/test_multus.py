@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 import time
@@ -10,7 +11,7 @@ log = logging.getLogger(__name__)
 
 
 @pytest.mark.abort_on_fail
-async def test_deploy_charm(ops_test, k8s_model):
+async def test_deploy_charm(ops_test, k8s_model, kubectl):
     charm = next(Path(".").glob("multus*.charm"), None)
     if not charm:
         log.info("Building Charm...")
@@ -21,10 +22,33 @@ async def test_deploy_charm(ops_test, k8s_model):
         await model.deploy(
             entity_url=charm.resolve(),
             trust=True,
+            config={"image-registry": ""},
         )
 
         await model.block_until(lambda: "multus" in model.applications, timeout=60 * 3)
         await model.wait_for_idle(status="active", timeout=60 * 5)
+        config = await model.applications["multus"].get_config()
+        assert config["release"]["value"] == "v4.3.2"
+
+    await kubectl(
+        "rollout",
+        "status",
+        "daemonset/kube-multus-ds",
+        "-n",
+        "kube-system",
+        "--timeout=300s",
+    )
+    daemonset = json.loads(
+        await kubectl(
+            "get", "daemonset/kube-multus-ds", "-n", "kube-system", "-o", "json"
+        )
+    )
+    container = next(
+        item
+        for item in daemonset["spec"]["template"]["spec"]["containers"]
+        if item["name"] == "kube-multus"
+    )
+    assert container["image"].endswith(":v4.3.2"), container["image"]
 
     # wait until all kubernetes-worker units have multus CNI config installed
     deadline = time.time() + 600

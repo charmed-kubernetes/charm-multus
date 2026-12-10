@@ -8,6 +8,7 @@ from typing import Tuple, Union
 
 import pytest
 import pytest_asyncio
+import yaml
 from kubernetes import config as k8s_config
 from kubernetes.client import Configuration
 from lightkube import Client, KubeConfig, codecs
@@ -24,6 +25,12 @@ def pytest_addoption(parser):
         "--k8s-cloud",
         action="store",
         help="Juju kubernetes cloud to reuse; if not provided, will generate a new cloud",
+    )
+    parser.addoption(
+        "--default-base", default="", help="Override the bundle's machine default-base"
+    )
+    parser.addoption(
+        "--series", default="", help="Legacy alias for a machine base override"
     )
 
 
@@ -51,11 +58,39 @@ async def charmed_kubernetes(ops_test):
             deploy, control_plane_app = False, control_plane_apps[0]
 
         if deploy:
+            core = ops_test.Bundle("kubernetes-core", channel="edge")
+            (core_path,) = await ops_test.async_render_bundles(core)
+            core_yaml = yaml.safe_load(core_path.read_text())
+            base = ops_test.request.config.getoption("--default-base")
+            series = ops_test.request.config.getoption("--series")
+            if base and series:
+                raise ValueError("Only one of --default-base or --series may be set")
+            series_to_base = {
+                "focal": "ubuntu@20.04",
+                "jammy": "ubuntu@22.04",
+                "noble": "ubuntu@24.04",
+            }
             overlays = [
-                ops_test.Bundle("kubernetes-core", channel="edge"),
+                core_path,
                 Path("tests/data/kube-ovn-overlay.yaml"),
                 Path("tests/data/vsphere-overlay.yaml"),
             ]
+            if base or series:
+                if series:
+                    base = series_to_base[series]
+                else:
+                    series = {v: k for k, v in series_to_base.items()}[base]
+                if "default-base" in core_yaml:
+                    override = {"default-base": base}
+                elif "series" in core_yaml:
+                    override = {"series": series}
+                else:
+                    raise KeyError(
+                        "kubernetes-core has neither default-base nor series"
+                    )
+                override_path = ops_test.tmp_path / "machine-base-overlay.yaml"
+                override_path.write_text(yaml.safe_dump(override))
+                overlays.append(override_path)
 
             log.info("Rendering overlays...")
             bundle, *overlays = await ops_test.async_render_bundles(*overlays)
@@ -69,17 +104,16 @@ async def charmed_kubernetes(ops_test):
 
         await model.wait_for_idle(status="active", timeout=60 * 60)
         kubeconfig_path = ops_test.tmp_path / "kubeconfig"
-        retcode, stdout, stderr = await ops_test.run(
-            "juju",
-            "scp",
-            f"{control_plane_app}/leader:/home/ubuntu/config",
-            kubeconfig_path,
-        )
-        if retcode != 0:
-            log.error(f"retcode: {retcode}")
-            log.error(f"stdout:\n{stdout.strip()}")
-            log.error(f"stderr:\n{stderr.strip()}")
-            pytest.fail("Failed to copy kubeconfig from kubernetes-control-plane")
+        control_plane = model.applications[control_plane_app]
+        (leader,) = [
+            unit for unit in control_plane.units if await unit.is_leader_from_status()
+        ]
+        action = await leader.run_action("get-kubeconfig")
+        action = await action.wait()
+        assert action.status == "completed", action.results
+        assert int(action.results["return-code"]) == 0, action.results
+        assert "kubeconfig" in action.results, action.results
+        kubeconfig_path.write_text(action.results["kubeconfig"])
         assert Path(kubeconfig_path).stat().st_size, "kubeconfig file is 0 bytes"
     yield CharmedKubernetes(kubeconfig_path, model)
 
@@ -95,17 +129,24 @@ async def k8s_client(charmed_kubernetes, module_name):
     namespace = f"{module_name}-{rand_str}"
     config = KubeConfig.from_file(charmed_kubernetes.kubeconfig)
     client = Client(
-        config=config.get(context_name="juju-context"),
+        config=config.get(),
         namespace=namespace,
         trust_env=False,
     )
     load_in_cluster_generic_resources(client)
-    namespace_obj = Namespace(metadata=ObjectMeta(name=namespace))
+    namespace_obj = Namespace(
+        metadata=ObjectMeta(
+            name=namespace,
+            labels={"pod-security.kubernetes.io/enforce": "privileged"},
+        )
+    )
     log.info(f"Creating namespace {namespace} for use with lightkube client")
     client.create(namespace_obj)
-    yield client, namespace
-    log.info(f"Deleting namespace {namespace} for use with lightkube client")
-    client.delete(Namespace, namespace)
+    try:
+        yield client, namespace
+    finally:
+        log.info(f"Deleting namespace {namespace} for use with lightkube client")
+        client.delete(Namespace, namespace)
 
 
 @pytest.fixture(scope="module")
@@ -180,19 +221,26 @@ def kube_ovn_subnet(k8s_client):
         log.info("Removed Kube-OVN subnet")
 
 
-@pytest.fixture()
+@pytest_asyncio.fixture()
 async def kube_ovn_nad(ops_test, kube_ovn_subnet, k8s_model):
     log.info("Configuring Multus Charm with Kube-OVN NAD")
     _, k8s_alias = k8s_model
     with ops_test.model_context(k8s_alias) as model:
         multus_app = model.applications["multus"]
+        original = (await multus_app.get_config())["network-attachment-definitions"][
+            "value"
+        ]
         path = Path.cwd() / "tests/data/kube_ovn_nad.yaml"
-        with open(path) as f:
-            await multus_app.set_config({"network-attachment-definitions": f.read()})
+        try:
+            await multus_app.set_config(
+                {"network-attachment-definitions": path.read_text()}
+            )
+            await model.wait_for_idle(status="active", timeout=60 * 5)
             yield
-            log.info("Deleting Kube-OVN NAD")
-            await multus_app.set_config({"network-attachment-definitions": ""})
-    log.info("Removed Kube-OVN NAD")
+        finally:
+            log.info("Restoring Kube-OVN NAD configuration")
+            await multus_app.set_config({"network-attachment-definitions": original})
+            await model.wait_for_idle(status="active", timeout=60 * 5)
 
 
 @pytest.fixture()
@@ -203,11 +251,9 @@ def multinic_pod(k8s_client, kube_ovn_nad):
     resources = []
     for rsc in codecs.load_all_yaml(path.read_text()):
         resources.append(client.create(rsc))
-    pod = list(client.list(Pod, namespace="default"))[0]
-
-    client.wait(Pod, "multinicpod", for_conditions=["Ready"], namespace="default")
     try:
-        yield pod
+        client.wait(Pod, "multinicpod", for_conditions=["Ready"], namespace="default")
+        yield client.get(Pod, "multinicpod", namespace="default")
     finally:
         log.info("Deleting Test Pod")
         for rsc in reversed(resources):
